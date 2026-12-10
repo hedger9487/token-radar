@@ -1,0 +1,17 @@
+name: pcc-egress-test
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe web.pcc.gov.tw
+        run: |
+          echo "== egress IP =="
+          curl -s --max-time 20 https://api.ipify.org; echo
+          echo "== pcc homepage =="
+          curl -s -o /dev/null -w "homepage HTTP %{http_code}\n" --max-time 30 https://web.pcc.gov.tw/
+          echo "== pcc tender list =="
+          curl -s -o /dev/null -w "list HTTP %{http_code}\n" --max-time 30 "https://web.pcc.gov.tw/prkms/tender/common/advanced/readTenderAdvanced"
+          echo "== planpe mirror =="
+          curl -s -o /dev/null -w "planpe HTTP %{http_code}\n" --max-time 30 "https://planpe.pcc.gov.tw/prkms/tender/common/advanced/readTenderAdvanced"
