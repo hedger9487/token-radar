@@ -1,6 +1,7 @@
-// Token Radar's plain dashboard. It reads window.RADAR (written beside dashboard/ by main.ts) and
-// renders the ranked board, a filterable table, a per-protocol detail drawer with the model's own
-// inputs and the protocol's farm plan. No network: every byte it shows is in data.js.
+// Token Radar's plain dashboard, radar-3. It reads window.RADAR (written beside dashboard/ by
+// main.ts) and renders the ranked board, a filterable table, a per-protocol detail drawer with the
+// model's own inputs and the protocol's costed farm plan, and the 758-protocol ledger. No network:
+// every byte it shows is in data.js.
 (function () {
   'use strict';
 
@@ -26,15 +27,58 @@
     if (days >= 365) return (days / 365).toFixed(1) + 'y';
     return Math.max(0, Math.round(days)) + 'd';
   }
-  // The model in one function: the page recomputes a row from the snapshot figures and checks the
-  // number board.json carries, so the page's code and the board's data are visibly the same arithmetic.
-  function impliedOf(row, model) {
-    var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
-    var growthMult = 1 + (growth / 100) * model.growth_weight;
-    var age = row.age_days === null || row.age_days === undefined ? model.unknown_age_days : row.age_days;
-    var maturity = model.maturity_floor + (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-    var chainMult = 1 + model.chain_weight * Math.min((row.chains || []).length, model.chain_cap);
-    return Math.max(1, Math.round(row.tvl_usd * row.category_multiple * growthMult * maturity * chainMult));
+  function fmtMoney(n) { return '$' + (n < 0 ? '-' : '') + Math.abs(n).toFixed(2); }
+  // The model in two functions: the page recomputes a row from the snapshot figures and the fitted
+  // coefficients, and checks the number board.json carries, so the page's code and the board's data
+  // are visibly the same arithmetic. implied = exp(a + b*log(TVL)) x launch odds, where the odds
+  // are the logistic model on the row's nine features.
+  function oddsOf(row) {
+    var f = DATA.fitted;
+    var z = f.odds_beta[0];
+    for (var i = 0; i < row.odds_features.length; i++) {
+      z += f.odds_beta[i + 1] * (row.odds_features[i] - f.odds_mu[i]) / f.odds_sd[i];
+    }
+    z = Math.max(-30, Math.min(30, z));
+    return 1 / (1 + Math.exp(-z));
+  }
+  function impliedOf(row) {
+    var f = DATA.fitted;
+    var curve = Math.exp(f.curve_intercept + f.curve_slope * Math.log(Math.max(1, row.tvl_usd)));
+    return Math.max(1, Math.round(curve * oddsOf(row)));
+  }
+  // The farm economics, recomputed from the row and the model's stated constants: an airdrop pool
+  // assumed at 7.5% of implied value, shared pro-rata among farmers who together supply 10% of
+  // the TVL, against gas and the T-bill return the same capital would earn over the same hold.
+  function capitalFor(p) {
+    if (p.tvl_usd >= 5e9) return 250;
+    if (p.tvl_usd >= 1e9) return 150;
+    if (p.tvl_usd >= 1e8) return 100;
+    return 50;
+  }
+  function holdDaysFor(age) {
+    if (age === null || age === undefined) return 30;
+    if (age < 180) return 60;
+    if (age < 365) return 45;
+    return 30;
+  }
+  function econOf(row) {
+    var m = DATA.model;
+    var capital = capitalFor(row);
+    var hold = holdDaysFor(row.age_days);
+    var setupGas = capital >= 150 ? 8 : 4;
+    var weeks = Math.ceil(hold / 7);
+    var totalGas = setupGas + m.gas_weekly_usd * weeks;
+    var hours = 0.25 + (weeks * 10) / 60 + 10 / 60 + 5 / 60;
+    var expected = m.airdrop_pool_share * row.implied_value_usd * (capital / (m.farmer_tvl_share * Math.max(1, row.tvl_usd)));
+    var opportunity = (capital * m.tbill_rate * hold) / 365;
+    var net = expected - totalGas - opportunity;
+    var annualised = (net / capital) * (365 / hold);
+    return {
+      capital_usd: capital, hold_days: hold, setup_gas_usd: setupGas, weekly_gas_usd: m.gas_weekly_usd,
+      total_gas_usd: totalGas, opportunity_usd: opportunity, expected_airdrop_usd: expected, net_usd: net,
+      hours: hours, net_per_hour_usd: net / hours, annualised_return: annualised, tbill_usd: opportunity,
+      verdict: net > 0 && annualised > m.tbill_rate ? 'GO' : 'WAIT'
+    };
   }
 
   function el(tag, attrs) {
@@ -59,20 +103,9 @@
   }
 
   // The farm plan is the same derivation main.ts writes to board.json: category, chains, TVL and age
-  // decide the action, the capital, the hold and every cost and time. No name is special-cased.
+  // decide the action, the capital, the hold and every cost and time, and the last step carries the
+  // costed verdict. No name is special-cased.
   function chainOf(p) { return p.chains && p.chains.length > 0 ? p.chains[0] : 'its main chain'; }
-  function capitalFor(p) {
-    if (p.tvl_usd >= 5e9) return 250;
-    if (p.tvl_usd >= 1e9) return 150;
-    if (p.tvl_usd >= 1e8) return 100;
-    return 50;
-  }
-  function holdDaysFor(age) {
-    if (age === null || age === undefined) return 30;
-    if (age < 180) return 60;
-    if (age < 365) return 45;
-    return 30;
-  }
   function actionFor(p, capital, chain) {
     var c = (p.category || '').toLowerCase();
     var name = p.name;
@@ -102,15 +135,19 @@
   }
   function farmSteps(p) {
     var chain = chainOf(p);
-    var capital = capitalFor(p);
-    var hold = holdDaysFor(p.age_days);
+    var econ = p.econ;
+    var capital = econ.capital_usd;
+    var hold = econ.hold_days;
+    var verdict = econ.verdict === 'GO'
+      ? 'Verdict GO: the expected airdrop of $' + econ.expected_airdrop_usd.toFixed(2) + ' beats $' + econ.total_gas_usd + ' of gas plus $' + econ.tbill_usd.toFixed(2) + ' of T-bill return, netting $' + econ.net_usd.toFixed(2) + ' over ' + econ.hours.toFixed(1) + ' hours, about $' + econ.net_per_hour_usd.toFixed(2) + ' an hour.'
+      : 'Verdict WAIT: the expected airdrop of $' + econ.expected_airdrop_usd.toFixed(2) + ' does not beat $' + econ.total_gas_usd + ' of gas plus $' + econ.tbill_usd.toFixed(2) + ' of T-bill return, netting $' + econ.net_usd.toFixed(2) + ' over ' + econ.hours.toFixed(1) + ' hours. Only farm it with more capital, or skip it.';
     return [
       { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
-      { text: actionFor(p, capital, chain), cost: '$' + capital + ' of capital and about $' + (capital >= 150 ? 8 : 4) + ' of gas', time: '15 minutes to set up' },
-      { text: 'Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.', cost: 'about $2 of gas a week', time: '10 minutes a week' },
-      { text: 'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot.', cost: 'the $' + capital + ' stays in the position', time: hold + ' days' },
+      { text: actionFor(p, capital, chain), cost: '$' + capital + ' of capital and about $' + econ.setup_gas_usd + ' of gas', time: '15 minutes to set up' },
+      { text: 'Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.', cost: 'about $' + econ.weekly_gas_usd + ' of gas a week, $' + econ.total_gas_usd + ' in total over ' + hold + ' days', time: '10 minutes a week' },
+      { text: 'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot.', cost: 'the $' + capital + ' stays in the position, and the same capital in T-bills would pay $' + econ.tbill_usd.toFixed(2) + ' over the hold', time: hold + ' days' },
       { text: "Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.", cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
-      { text: 'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.', cost: 'nothing but the log', time: '5 minutes' }
+      { text: verdict + ' Implied value $' + Math.round(p.implied_value_usd).toLocaleString('en-US') + ' at ' + (p.launch_odds * 100).toFixed(0) + '% launch odds, so the farm is a bet on a launch that may never come.', cost: 'nothing but the log', time: '5 minutes' }
     ].map(stepText);
   }
 
@@ -121,12 +158,14 @@
     if (params.get('q')) state.q = params.get('q');
     if (params.get('p')) state.selected = params.get('p');
     if (params.get('category')) state.category = params.get('category');
+    if (params.get('tab')) state.tab = params.get('tab');
     if (params.get('w') === '1') state.watchlistOnly = true;
   }
   function writeHash() {
     var params = new URLSearchParams();
     if (state.q) params.set('q', state.q);
     if (state.category !== 'all') params.set('category', state.category);
+    if (state.tab !== 'pre-token') params.set('tab', state.tab);
     if (state.selected) params.set('p', state.selected);
     if (state.watchlistOnly) params.set('w', '1');
     var next = params.toString();
@@ -150,7 +189,7 @@
       var av, bv;
       if (key === 'name') { av = a.name.toLowerCase(); bv = b.name.toLowerCase(); }
       else if (key === 'tvl') { av = a.tvl_usd; bv = b.tvl_usd; }
-      else if (key === 'multiple') { av = a.category_multiple; bv = b.category_multiple; }
+      else if (key === 'odds') { av = a.launch_odds; bv = b.launch_odds; }
       else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
       else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
       else { av = a.implied_value_usd; bv = b.implied_value_usd; }
@@ -158,6 +197,12 @@
       if (av > bv) return state.dir;
       return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
     });
+  }
+
+  function goCount() { return DATA.rows.filter(function (r) { return r.econ.verdict === 'GO'; }).length; }
+  function liveSetAside() {
+    return DATA.ledger.filter(function (b) { return b.reason.indexOf('live token') === 0; })
+      .reduce(function (s, b) { return s + b.count; }, 0);
   }
 
   function header() {
@@ -175,14 +220,30 @@
     return el('section', { class: 'lede' },
       el('div', null,
         el('h1', { text: DATA.watchlist_size + ' watchlist protocols, ranked by implied value' }),
-        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. The early radar adds ' + DATA.early_size + ' pre-token protocols below that floor. Implied value is a model, not a promise.' })
+        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. The early radar adds ' + DATA.early_size + ' pre-token protocols below that floor and ' + DATA.above_floor_size + ' clean ones above it, for ' + DATA.board_size + ' ranked rows. Implied value is a model, not a promise.' })
       ),
       el('div', { class: 'facts' },
         el('div', { class: 'fact' }, el('span', { text: 'Watchlist covered' }), el('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size })),
         el('div', { class: 'fact' }, el('span', { text: 'Pre-token rows scored' }), el('b', { text: String(DATA.board_size) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Early rows below the floor' }), el('b', { text: String(DATA.early_size) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Live-token protocols set aside' }), el('b', { text: String(DATA.live_size) }))
+        el('div', { class: 'fact' }, el('span', { text: 'Protocols accounted for' }), el('b', { text: DATA.total_protocols + ' / ' + DATA.total_protocols })),
+        el('div', { class: 'fact' }, el('span', { text: 'Farms clearing the T-bill hurdle' }), el('b', { text: goCount() + ' GO of ' + DATA.board_size }))
       )
+    );
+  }
+
+  function evidence() {
+    var v = DATA.validation;
+    return el('section', { class: 'panel evidence' },
+      el('h2', { text: 'Evidence first: what the model proved before it ranked anything' }),
+      el('div', { class: 'ev-grid' },
+        el('div', { class: 'ev' }, el('b', { text: v.odds_cv.auc.toFixed(3) }), el('span', { text: 'Launch-odds AUC, 5-fold held-out (n=758)' })),
+        el('div', { class: 'ev' }, el('b', { text: v.odds_cv.brier.toFixed(3) }), el('span', { text: 'Launch-odds Brier score, 5-fold held-out' })),
+        el('div', { class: 'ev' }, el('b', { text: v.curve_walkforward_median_actual_pred.toFixed(2) + 'x' }), el('span', { text: 'Size-curve walk-forward: median realised / predicted market cap' })),
+        el('div', { class: 'ev' }, el('b', { text: v.odds_walkforward.auc.toFixed(3) }), el('span', { text: 'Launch-odds walk-forward AUC (fit pre-2025, tested 2025+)' })),
+        el('div', { class: 'ev' }, el('b', { text: DATA.model.bootstrap_draws + ' draws' }), el('span', { text: 'Bootstrap resamples behind every row\u2019s rank range' })),
+        el('div', { class: 'ev' }, el('b', { text: DATA.total_protocols + ' accounted' }), el('span', { text: DATA.board_size + ' ranked, ' + (DATA.total_protocols - DATA.board_size - liveSetAside()) + ' pre-token set aside, ' + liveSetAside() + ' live' }))
+      ),
+      el('p', { class: 'sub', text: 'The walk-forward odds AUC is low on purpose: protocols listed in 2025 have had little time to launch, so the label is censored for the young cohort. It is reported as measured, not hidden. Rank ranges are wide because market caps vary widely around the size curve; a rank is a claim with an interval, not a point.' })
     );
   }
 
@@ -195,15 +256,17 @@
       categories.map(function (c) { return el('option', { value: c, text: c, selected: c === state.category ? 'selected' : null }); })
     );
     select.addEventListener('change', function () { state.category = select.value; writeHash(); render(); });
-    var pre = el('button', { type: 'button', 'aria-pressed': state.tab === 'pre-token' ? 'true' : 'false', text: 'Pre-token', onclick: function () { state.tab = 'pre-token'; render(); } });
-    var live = el('button', { type: 'button', 'aria-pressed': state.tab === 'live' ? 'true' : 'false', text: 'Live token', onclick: function () { state.tab = 'live'; render(); } });
+    var tabBtn = function (tab, label) {
+      return el('button', { type: 'button', 'aria-pressed': state.tab === tab ? 'true' : 'false', text: label, onclick: function () { state.tab = tab; writeHash(); render(); } });
+    };
     var watch = el('button', { type: 'button', 'aria-pressed': state.watchlistOnly ? 'true' : 'false', text: 'Watchlist only', onclick: function () { state.watchlistOnly = !state.watchlistOnly; writeHash(); render(); } });
+    var count = state.tab === 'pre-token' ? rows().length + ' rows shown' : state.tab === 'live' ? DATA.live.length + ' live-token protocols' : DATA.total_protocols + ' protocols in the ledger';
     return el('div', { class: 'controls' },
       el('div', { class: 'field' }, el('label', { for: 'q', text: 'Search' }), search),
       el('div', { class: 'field' }, el('label', { for: 'category', text: 'Category' }), select),
-      el('div', { class: 'field' }, el('span', { class: 'sub', text: 'Token status' }), el('div', { class: 'tabs' }, pre, live)),
+      el('div', { class: 'field' }, el('span', { class: 'sub', text: 'View' }), el('div', { class: 'tabs' }, tabBtn('pre-token', 'Pre-token'), tabBtn('live', 'Live token'), tabBtn('ledger', 'Ledger'))),
       el('div', { class: 'field' }, el('span', { class: 'sub', text: 'Scope' }), el('div', { class: 'tabs' }, watch)),
-      el('span', { class: 'count', text: state.tab === 'pre-token' ? rows().length + ' rows shown' : DATA.live.length + ' live-token protocols' })
+      el('span', { class: 'count', text: count })
     );
   }
 
@@ -245,28 +308,30 @@
         el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
         el('td', { class: 'num ' + growthClass, text: growth }),
         el('td', { class: 'num', text: fmtAge(r.age_days) }),
-        el('td', { class: 'num', text: r.category_multiple.toFixed(2) + 'x' }),
+        el('td', { class: 'num', text: (r.launch_odds * 100).toFixed(0) + '%' }),
         el('td', null, el('div', { class: 'implied' },
           el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
           el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) })
         )),
-        el('td', null, el('span', { class: 'status', text: 'no token' }))
+        el('td', { class: 'num', text: r.rank_lo + '–' + r.rank_hi }),
+        el('td', null, el('span', { class: r.econ.verdict === 'GO' ? 'verdict go' : 'verdict wait', text: r.econ.verdict }))
       );
       tbody.appendChild(tr);
     });
     return el('div', { class: 'panel' },
       el('div', { class: 'table-wrap' },
         el('table', null,
-          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest implied value first. Select a row for its model and farm plan.' }),
+          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest implied value first. Select a row for its model, odds and farm plan.' }),
           el('thead', null, el('tr', null,
             sortHeader('implied', 'Rank'),
             sortHeader('name', 'Protocol'),
             sortHeader('tvl', 'TVL'),
             sortHeader('growth', '7d'),
             sortHeader('age', 'Age'),
-            sortHeader('multiple', 'xTVL'),
+            sortHeader('odds', 'Odds'),
             sortHeader('implied', 'Implied value'),
-            el('th', { scope: 'col', text: 'Token' })
+            el('th', { scope: 'col', text: 'Rank range' }),
+            el('th', { scope: 'col', text: 'Farm' })
           )),
           tbody
         )
@@ -289,7 +354,7 @@
     return el('div', { class: 'panel' },
       el('div', { class: 'table-wrap' },
         el('table', null,
-          el('caption', { class: 'sub', text: 'Token live: these protocols already trade, so their market cap is a fact, not a model. They are set aside from the pre-token ranking.' }),
+          el('caption', { class: 'sub', text: 'Token live: the ' + DATA.live.length + ' largest by market cap of the ' + liveSetAside() + ' protocols that already trade, so their market cap is a fact, not a model. They are set aside from the pre-token ranking.' }),
           el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Status' }), el('th', { scope: 'col', text: 'Protocol' }), el('th', { scope: 'col', text: 'TVL' }), el('th', { scope: 'col', text: '7d' }), el('th', { scope: 'col', text: 'Market cap' }), el('th', { scope: 'col', text: 'Token' }))),
           tbody
         )
@@ -297,29 +362,76 @@
     );
   }
 
+  function ledgerTable() {
+    var tbody = el('tbody');
+    DATA.ledger.forEach(function (b) {
+      tbody.appendChild(el('tr', null,
+        el('td', null, el('b', { text: b.reason })),
+        el('td', { class: 'num', text: String(b.count) }),
+        el('td', { class: 'num', text: (100 * b.count / DATA.total_protocols).toFixed(1) + '%' })
+      ));
+    });
+    return el('div', { class: 'panel ledger' },
+      el('h2', { text: 'The ledger: all ' + DATA.total_protocols + ' protocols accounted for' }),
+      el('p', { class: 'sub', text: 'Nothing in the snapshot is dropped silently. Ranked rows are the watchlist plus every other pre-token protocol that passes the watchlist\u2019s own cleanliness rule. Pre-token protocols set aside are wrapped, staked or bridged products of a token that already trades, versioned pools, or exchange products. Live-token protocols are set aside because their token already trades.' }),
+      el('div', { class: 'table-wrap' }, el('table', null,
+        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Bucket' }), el('th', { scope: 'col', text: 'Protocols' }), el('th', { scope: 'col', text: 'Share' }))),
+        tbody
+      ))
+    );
+  }
+
   function modelPanel() {
     var m = DATA.model;
-    var top = (DATA.multiples || []).filter(function (x) { return x.n >= 3; }).slice(0, 8);
-    var multRows = top.map(function (x) {
+    var v = DATA.validation;
+    var f = DATA.fitted;
+    var ablRows = v.ablation.map(function (a) {
       return el('tr', null,
-        el('td', { text: x.category }),
-        el('td', { class: 'num', text: x.n + ' live' }),
-        el('td', { class: 'num', text: x.median === null ? 'n/a' : x.median.toFixed(2) + 'x' }),
-        el('td', { class: 'num', text: x.multiple.toFixed(2) + 'x' })
+        el('td', { text: a.variant }),
+        el('td', { class: 'num', text: a.median_abs_log_err.toFixed(4) }),
+        el('td', { text: a.variant === 'log(TVL) only' ? 'kept' : 'cut: worse held-out' })
+      );
+    });
+    var featRows = f.odds_features.map(function (name, i) {
+      return el('tr', null,
+        el('td', { text: name }),
+        el('td', { class: 'num', text: f.odds_beta[i + 1].toFixed(2) })
       );
     });
     return el('section', { class: 'panel model' },
       el('h2', { text: 'How implied value is computed' }),
-      el('p', { class: 'sub', text: 'Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand-picked.' }),
+      el('p', { class: 'sub', text: 'Every row is scored by two fits of the snapshot figures, and nothing else. No protocol name is special-cased, and no row is hand-picked.' }),
       el('div', { class: 'formula' },
-        'implied = round( tvl_usd x categoryMultiple x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' x ' + m.maturity_range + ') x (1 + ' + m.chain_weight + ' x min(chains, ' + m.chain_cap + ')) )'
+        'implied = round( exp(' + f.curve_intercept.toFixed(3) + ' + ' + f.curve_slope.toFixed(3) + ' x ln(tvl_usd)) x launch odds )'
       ),
-      el('p', { class: 'sub', text: 'The category multiple is the market itself: the median mcap/TVL of the live-token protocols in the same category, shrunk toward the market median ' + DATA.global_multiple.toFixed(2) + 'x (prior weight ' + m.prior_weight + ') and clipped to ' + m.multiple_min + '–' + m.multiple_max + 'x. Categories with fewer than ' + m.min_comparables + ' live comparables use the market median outright, so one miscategorised token cannot decide a whole category. A dollar of TVL is not worth the same everywhere: allocator tokens trade near 0.01x TVL because the TVL is client assets, DEX tokens near 0.3x. Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + m.unknown_age_days + ' days. The early radar is every clean pre-token protocol below the watchlist floor, and the live-token protocols are set aside with their market caps shown.' }),
-      el('h3', { text: 'Category multiples from live comparables' }),
+      el('p', { class: 'sub', text: 'The size curve is a Huber regression of log market cap on log TVL, fitted on the ' + f.curve_fit_n + ' live-token protocols that record a positive market cap (a = ' + f.curve_intercept.toFixed(3) + ', b = ' + f.curve_slope.toFixed(3) + '). A slope below 1 means a dollar of TVL is worth less, in market-cap terms, at larger protocols. The launch odds are a logistic regression on all 758 protocols, label 1 when a token is on record, with nine features from the snapshot (coefficients below, per standard deviation). Age, 7d growth and category reach the value through the odds, where the held-out test says they help; they were cut from the size curve, where the same test says they hurt.' }),
+      el('h3', { text: 'Held-out validation, measured by this build' }),
       el('div', { class: 'table-wrap' }, el('table', { class: 'mults' },
-        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Category' }), el('th', { scope: 'col', text: 'Comparables' }), el('th', { scope: 'col', text: 'Median mcap/TVL' }), el('th', { scope: 'col', text: 'Multiple used' }))),
-        el('tbody', null, multRows)
-      ))
+        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Test' }), el('th', { scope: 'col', text: 'Result' }), el('th', { scope: 'col', text: 'Split' }))),
+        el('tbody', null,
+          el('tr', null, el('td', { text: 'Launch odds, 5-fold AUC' }), el('td', { class: 'num', text: v.odds_cv.auc.toFixed(3) }), el('td', { text: '5 folds, n=758' })),
+          el('tr', null, el('td', { text: 'Launch odds, 5-fold Brier' }), el('td', { class: 'num', text: v.odds_cv.brier.toFixed(3) }), el('td', { text: '5 folds, n=758' })),
+          el('tr', null, el('td', { text: 'Launch odds, walk-forward AUC' }), el('td', { class: 'num', text: v.odds_walkforward.auc.toFixed(3) }), el('td', { text: 'fit listed < 2025 (' + v.odds_walkforward.train_n + '), tested 2025+ (' + v.odds_walkforward.test_n + ')' })),
+          el('tr', null, el('td', { text: 'Launch odds, walk-forward Brier' }), el('td', { class: 'num', text: v.odds_walkforward.brier.toFixed(3) }), el('td', { text: 'same split; young protocols have had little time to launch, so the label is censored' })),
+          el('tr', null, el('td', { text: 'Size curve, 5-fold median |log error|' }), el('td', { class: 'num', text: v.curve_cv_median_abs_log_err.toFixed(3) }), el('td', { text: '5 folds, n=' + f.curve_fit_n })),
+          el('tr', null, el('td', { text: 'Size curve, 5-fold median predicted / actual' }), el('td', { class: 'num', text: v.curve_cv_median_pred_actual.toFixed(3) }), el('td', { text: '5 folds, n=' + f.curve_fit_n })),
+          el('tr', null, el('td', { text: 'Size curve, walk-forward median actual / predicted' }), el('td', { class: 'num', text: v.curve_walkforward_median_actual_pred.toFixed(2) + 'x' }), el('td', { text: 'fit listed < 2025 (' + v.curve_walkforward_train_n + '), tested 2025+ (' + v.curve_walkforward_test_n + ')' }))
+        )
+      )),
+      el('h3', { text: 'Ablation: what was tried on the size curve and cut' }),
+      el('div', { class: 'table-wrap' }, el('table', { class: 'mults' },
+        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Size-curve variant' }), el('th', { scope: 'col', text: '5-fold median |log error|' }), el('th', { scope: 'col', text: 'Decision' }))),
+        el('tbody', null, ablRows)
+      )),
+      el('h3', { text: 'Launch-odds coefficients (logistic, per standard deviation)' }),
+      el('div', { class: 'table-wrap' }, el('table', { class: 'mults' },
+        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Feature' }), el('th', { scope: 'col', text: 'Coefficient' }))),
+        el('tbody', null,
+          el('tr', null, el('td', { text: 'intercept' }), el('td', { class: 'num', text: f.odds_beta[0].toFixed(2) })),
+          featRows
+        )
+      )),
+      el('p', { class: 'sub', text: 'Rank ranges come from ' + m.bootstrap_draws + ' bootstrap resamples of the two fit sets: each row is refitted and re-ranked, and the range is its 5th–95th percentile rank. Farm economics assume an airdrop pool of ' + (m.airdrop_pool_share * 100) + '% of implied value, shared pro-rata among farmers who together supply ' + (m.farmer_tvl_share * 100) + '% of the TVL, against $' + m.gas_weekly_usd + ' of gas a week and a ' + (m.tbill_rate * 100) + '% T-bill hurdle. The ' + DATA.above_floor_size + ' ranked rows above the $50M floor pass the snapshot\u2019s own field rule; the house\u2019s parentProtocol record is not one of the snapshot\u2019s ten fields, so the board ranks them as the field rule reads them.' })
     );
   }
 
@@ -349,11 +461,21 @@
     writeHash();
     dialog.textContent = '';
     var steps = farmSteps(row);
+    var recomputed = impliedOf(row);
+    var econ = econOf(row);
+    var econMatch = Math.abs(econ.net_usd - row.econ.net_usd) < 0.01 && econ.verdict === row.econ.verdict;
+    var featRows = DATA.fitted.odds_features.map(function (name, i) {
+      return el('tr', null,
+        el('td', { text: name }),
+        el('td', { class: 'num', text: row.odds_features[i].toFixed(3) }),
+        el('td', { class: 'num', text: DATA.fitted.odds_beta[i + 1].toFixed(2) })
+      );
+    });
     dialog.appendChild(el('div', { class: 'detail-head' },
       el('div', null,
-        el('span', { class: 'brand-name', text: 'Rank ' + row.rank + ' of ' + DATA.board_size }),
+        el('span', { class: 'brand-name', text: 'Rank ' + row.rank + ' of ' + DATA.board_size + '  ·  rank range ' + row.rank_lo + '–' + row.rank_hi }),
         el('h2', { id: 'detail-title', text: row.name }),
-        el('p', { class: 'sub', text: (row.category || 'Other') + ' on ' + (row.chains && row.chains.length ? row.chains.join(', ') : 'an unnamed chain') })
+        el('p', { class: 'sub', text: (row.category || 'Other') + ' on ' + (row.chains && row.chains.length ? row.chains.join(', ') : 'an unnamed chain') + (row.watchlist ? '  ·  Watchlist' : '') })
       ),
       el('button', { class: 'close', type: 'button', 'aria-label': 'Close details', text: 'Close', onclick: function () { dialog.close(); } })
     ));
@@ -361,15 +483,36 @@
       el('h3', { text: 'Implied value' }),
       el('div', { class: 'equation' },
         el('div', null, el('span', { text: 'TVL' }), el('b', { class: 'num', text: fmtUsd(row.tvl_usd) })),
-        el('div', null, el('span', { text: 'Category multiple (' + (row.category || 'Other') + ', ' + row.category_n + ' live comparables)' }), el('b', { class: 'num', text: row.category_multiple.toFixed(2) + 'x' })),
+        el('div', null, el('span', { text: 'Size-curve value (market cap at this TVL)' }), el('b', { class: 'num', text: fmtUsd(row.curve_value_usd) })),
+        el('div', null, el('span', { text: 'Launch odds' }), el('b', { class: 'num', text: (row.launch_odds * 100).toFixed(0) + '%' })),
         el('div', null, el('span', { text: 'Seven-day growth' }), el('b', { class: 'num', text: fmtPct(row.change_7d) })),
         el('div', null, el('span', { text: 'Age with no token' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
-        el('div', null, el('span', { text: 'Growth multiplier' }), el('b', { class: 'num', text: String(row.growth_multiplier) })),
-        el('div', null, el('span', { text: 'Maturity multiplier' }), el('b', { class: 'num', text: String(row.maturity_multiplier) })),
-        el('div', null, el('span', { text: 'Chain multiplier (' + (row.chains || []).length + ' chains)' }), el('b', { class: 'num', text: String(row.chain_multiplier) })),
+        el('div', null, el('span', { text: 'Rank range (bootstrap 5th–95th)' }), el('b', { class: 'num', text: row.rank_lo + '–' + row.rank_hi })),
         el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
       ),
-      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + fmtUsd(impliedOf(row, DATA.model)) + (impliedOf(row, DATA.model) === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
+      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same two fits score every protocol. The page recomputes this row as ' + fmtUsd(recomputed) + (recomputed === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
+    ));
+    dialog.appendChild(el('section', { class: 'detail-section' },
+      el('h3', { text: 'Launch odds: nine features' }),
+      el('div', { class: 'table-wrap' }, el('table', { class: 'mults' },
+        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Feature' }), el('th', { scope: 'col', text: 'Value' }), el('th', { scope: 'col', text: 'Coef.' }))),
+        el('tbody', null, featRows)
+      ))
+    ));
+    dialog.appendChild(el('section', { class: 'detail-section' },
+      el('h3', { text: 'Farm economics' }),
+      el('div', { class: 'equation' },
+        el('div', null, el('span', { text: 'Capital' }), el('b', { class: 'num', text: '$' + row.econ.capital_usd })),
+        el('div', null, el('span', { text: 'Hold' }), el('b', { class: 'num', text: row.econ.hold_days + ' days' })),
+        el('div', null, el('span', { text: 'Expected airdrop' }), el('b', { class: 'num', text: fmtMoney(row.econ.expected_airdrop_usd) })),
+        el('div', null, el('span', { text: 'Gas in total' }), el('b', { class: 'num', text: '$' + row.econ.total_gas_usd })),
+        el('div', null, el('span', { text: 'T-bill return on the same capital' }), el('b', { class: 'num', text: fmtMoney(row.econ.tbill_usd) })),
+        el('div', null, el('span', { text: 'Net over ' + row.econ.hours.toFixed(1) + ' hours' }), el('b', { class: 'num', text: fmtMoney(row.econ.net_usd) })),
+        el('div', null, el('span', { text: 'Net per hour' }), el('b', { class: 'num', text: fmtMoney(row.econ.net_per_hour_usd) })),
+        el('div', null, el('span', { text: 'Annualised return vs ' + (DATA.model.tbill_rate * 100) + '% T-bill' }), el('b', { class: 'num', text: (row.econ.annualised_return * 100).toFixed(0) + '%' })),
+        el('div', null, el('span', { text: 'Verdict' }), el('b', { class: 'num', text: row.econ.verdict }))
+      ),
+      el('p', { class: 'sub', text: 'The page recomputes these economics from the row and the stated assumptions' + (econMatch ? ', and they match.' : ', and they differ: the data would be stale.') + ' A GO needs a positive net and an annualised return above the T-bill rate.' })
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),
@@ -392,9 +535,12 @@
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
     shell.appendChild(lede());
+    shell.appendChild(evidence());
     if (state.tab === 'pre-token') shell.appendChild(topTen());
     shell.appendChild(controls());
-    shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
+    if (state.tab === 'pre-token') shell.appendChild(boardTable());
+    else if (state.tab === 'live') shell.appendChild(liveTable());
+    else shell.appendChild(ledgerTable());
     if (state.tab === 'pre-token') shell.appendChild(modelPanel());
     app.appendChild(shell);
     app.setAttribute('aria-busy', 'false');
