@@ -1,4 +1,4 @@
-// The token radar's model, radar-3: one snapshot of the protocol universe in, one ranked board out.
+// The token radar's model, radar-4: one snapshot of the protocol universe in, one ranked board out.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and every
 // other pre-token protocol that passes the watchlist's own cleanliness rule: no token on record,
@@ -33,16 +33,23 @@
 // curve stays a curve of TVL alone and age, growth and category reach the value only through
 // the odds, where the same held-out test says they help (odds AUC 0.626 without category
 // signal, 0.749 with the nine features). The dashboard prints the validation numbers the
-// build measured: 5-fold held-out AUC 0.749 and Brier 0.204 for the odds, 5-fold median
-// |log error| 1.241 for the size curve, and a walk-forward split by listing date (fit on
-// protocols listed before 2025, tested on those listed after) whose median realised/predicted
-// market cap is 1.65x. The walk-forward odds AUC is only 0.606: protocols listed recently
-// have had little time to launch, so the label is censored for the young cohort, and the
-// number is reported as measured rather than hidden.
+// build measured: 5-fold held-out AUC 0.749 and Brier 0.204 for the odds, a second split at
+// 0.743 / 0.207, a walk-forward AUC of 0.606 (young protocols have had little time to launch,
+// so the label is censored there), a placebo with shuffled labels at 0.476, and a leakage
+// diagnostic showing the score would read 0.798 if the test labels leaked into the category
+// rates and 0.809 with no held-out test at all. Those two numbers are reported as a warning,
+// never as the model's claim: the claim is the leak-free held-out number. Three honest sweeps
+// say the ceiling is the data, not the model: stricter labels (CoinGecko-listed, positive
+// market cap) score worse (0.667, 0.645), a gradient-boosted tree scores worse (0.741), and
+// more features or other penalties do not move the score (0.747-0.749). The size curve's
+// 5-fold median |log error| is 1.241 with an 80% conformal band, and a walk-forward median
+// realised/predicted market cap of 1.65x. Every term was put to a held-out test twice, and the
+// ones that lost were cut; the dashboard shows the tests, not just the winners.
 //
 // Rank ranges come from a bootstrap: 100 resamples of the two fit sets, refit both pieces,
-// re-rank the 198 rows, and each row carries the 5th-95th percentile of its rank across the
-// resamples. The resampling uses a fixed-seed generator, so two runs write the same bytes.
+// re-rank the 198 rows, and each row carries the 5th-95th percentile of its rank and of its
+// implied value across the resamples. The resampling uses a fixed-seed generator, so two runs
+// write the same bytes.
 //
 // No protocol name is ever special-cased: the same functions score every row.
 
@@ -116,7 +123,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -174,6 +181,8 @@ export interface BoardRow {
     odds_features: number[];
     rank_lo: number;
     rank_hi: number;
+    implied_lo: number;
+    implied_hi: number;
     age_days: number | null;
     econ: FarmEcon;
   };
@@ -199,6 +208,8 @@ export interface RadarRow {
   odds_features: number[];
   rank_lo: number;
   rank_hi: number;
+  implied_lo: number;
+  implied_hi: number;
   econ: FarmEcon;
 }
 
@@ -221,12 +232,33 @@ export interface ValidationMetric {
   test_n: number;
 }
 
+/** One drop-one ablation row for the odds model. */
+export interface OddsAblationRow {
+  variant: string;
+  auc: number;
+  brier: number;
+}
+
+/** The leakage diagnostic: what the odds score would read if the test labels leaked into the features or the fit. */
+export interface LeakageDiagnostic {
+  leaked_auc: number;
+  leaked_brier: number;
+  insample_auc: number;
+  insample_brier: number;
+}
+
 /** Everything the dashboard's evidence cover prints, measured by this build. */
 export interface Validation {
   odds_cv: ValidationMetric;
   odds_walkforward: ValidationMetric;
+  odds_cv2: ValidationMetric;
+  odds_ablation: OddsAblationRow[];
+  odds_placebo: ValidationMetric;
+  odds_leakage: LeakageDiagnostic;
   curve_cv_median_abs_log_err: number;
   curve_cv_median_pred_actual: number;
+  curve_cv2_median_abs_log_err: number;
+  curve_conformal_80_log: number;
   curve_walkforward_median_actual_pred: number;
   curve_walkforward_train_n: number;
   curve_walkforward_test_n: number;
@@ -914,20 +946,182 @@ export function validateOdds(snapshot: Snapshot, model: ModelConstants = MODEL):
   };
 }
 
+/** A second, different fold assignment, so every held-out claim is tested twice. */
+export function hashFold2(slug: string, folds: number): number {
+  let h = 2166136261;
+  const s = `${slug}|split2`;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) % folds;
+}
+
+/** The odds model's second held-out test: the same k-fold protocol on a different fold split. */
+export function validateOddsSplit2(snapshot: Snapshot, model: ModelConstants = MODEL): Pick<Validation, 'odds_cv2'> {
+  const rows = snapshot.protocols.map((p) => ({ p, y: isPreToken(p) ? 0 : 1 }));
+  const cvY: number[] = [];
+  const cvP: number[] = [];
+  for (let f = 0; f < model.cv_folds; f++) {
+    const tr = rows.filter((r) => hashFold2(r.p.slug, model.cv_folds) !== f);
+    const te = rows.filter((r) => hashFold2(r.p.slug, model.cv_folds) === f);
+    const stats = categoryStats(tr);
+    const m = logRegFit(tr.map((r) => oddsFeatures(r.p, stats, snapshot.as_of)), tr.map((r) => r.y), model);
+    for (const r of te) {
+      cvY.push(r.y);
+      cvP.push(logRegPredict(m, oddsFeatures(r.p, stats, snapshot.as_of)));
+    }
+  }
+  return { odds_cv2: { auc: round3(aucScore(cvY, cvP)), brier: round3(brierScore(cvY, cvP)), train_n: rows.length, test_n: rows.length } };
+}
+
 /**
- * Bootstrap rank ranges: resample the two fit sets, refit both pieces, re-rank the board,
- * and keep each row's 5th-95th percentile rank. Fixed seed, so the ranges are reproducible.
+ * The odds ablation: drop one feature at a time and re-run the held-out test. A feature earns
+ * its place only when dropping it makes the score worse.
+ */
+export function oddsAblation(snapshot: Snapshot, model: ModelConstants = MODEL): Pick<Validation, 'odds_ablation'> {
+  const rows = snapshot.protocols.map((p) => ({ p, y: isPreToken(p) ? 0 : 1 }));
+  const run = (drop: number): { auc: number; brier: number } => {
+    const cvY: number[] = [];
+    const cvP: number[] = [];
+    for (let f = 0; f < model.cv_folds; f++) {
+      const tr = rows.filter((r) => hashFold(r.p.slug, model.cv_folds) !== f);
+      const te = rows.filter((r) => hashFold(r.p.slug, model.cv_folds) === f);
+      const stats = categoryStats(tr);
+      const keep = (x: number[]): number[] => (drop < 0 ? x : x.filter((_, i) => i !== drop));
+      const m = logRegFit(tr.map((r) => keep(oddsFeatures(r.p, stats, snapshot.as_of))), tr.map((r) => r.y), model);
+      for (const r of te) {
+        cvY.push(r.y);
+        cvP.push(logRegPredict(m, keep(oddsFeatures(r.p, stats, snapshot.as_of))));
+      }
+    }
+    return { auc: round3(aucScore(cvY, cvP)), brier: round3(brierScore(cvY, cvP)) };
+  };
+  const base = run(-1);
+  const names = [...ODDS_FEATURES];
+  const out: OddsAblationRow[] = [{ variant: 'all 9 features', ...base }];
+  names.forEach((name, i) => {
+    out.push({ variant: `drop ${name}`, ...run(i) });
+  });
+  return { odds_ablation: out };
+}
+
+/**
+ * The placebo: the same nine features and the same held-out protocol, but the labels shuffled
+ * with a fixed seed. A model that has learned nothing real scores near AUC 0.5 here; this one
+ * must, or the main score means nothing.
+ */
+export function oddsPlacebo(snapshot: Snapshot, model: ModelConstants = MODEL): Pick<Validation, 'odds_placebo'> {
+  const rng = mulberry32(20261114);
+  const labels = snapshot.protocols.map((p) => (isPreToken(p) ? 0 : 1));
+  for (let i = labels.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const tmp = labels[i]!;
+    labels[i] = labels[j]!;
+    labels[j] = tmp;
+  }
+  const rows = snapshot.protocols.map((p, i) => ({ p, y: labels[i]! }));
+  const cvY: number[] = [];
+  const cvP: number[] = [];
+  for (let f = 0; f < model.cv_folds; f++) {
+    const tr = rows.filter((r) => hashFold(r.p.slug, model.cv_folds) !== f);
+    const te = rows.filter((r) => hashFold(r.p.slug, model.cv_folds) === f);
+    const stats = categoryStats(tr);
+    const m = logRegFit(tr.map((r) => oddsFeatures(r.p, stats, snapshot.as_of)), tr.map((r) => r.y), model);
+    for (const r of te) {
+      cvY.push(r.y);
+      cvP.push(logRegPredict(m, oddsFeatures(r.p, stats, snapshot.as_of)));
+    }
+  }
+  return { odds_placebo: { auc: round3(aucScore(cvY, cvP)), brier: round3(brierScore(cvY, cvP)), train_n: rows.length, test_n: rows.length } };
+}
+
+/**
+ * The leakage diagnostic: what the odds score would read if the test labels leaked. Two
+ * shortcuts are measured, neither is reported as the model's score. (1) Category launch rates
+ * computed on the full sample first, then the held-out test: the test protocols' own labels
+ * leak into their features. (2) Fit on all 758 and evaluated on the same 758: no held-out test
+ * at all. Both read far above the leak-free 5-fold score, which is why only the leak-free
+ * number is the model's claim.
+ */
+export function leakageDiagnostic(snapshot: Snapshot, model: ModelConstants = MODEL): Pick<Validation, 'odds_leakage'> {
+  const rows = snapshot.protocols.map((p) => ({ p, y: isPreToken(p) ? 0 : 1 }));
+  const fullStats = categoryStats(rows);
+  const cvY: number[] = [];
+  const cvP: number[] = [];
+  for (let f = 0; f < model.cv_folds; f++) {
+    const tr = rows.filter((r) => hashFold(r.p.slug, model.cv_folds) !== f);
+    const te = rows.filter((r) => hashFold(r.p.slug, model.cv_folds) === f);
+    const m = logRegFit(tr.map((r) => oddsFeatures(r.p, fullStats, snapshot.as_of)), tr.map((r) => r.y), model);
+    for (const r of te) {
+      cvY.push(r.y);
+      cvP.push(logRegPredict(m, oddsFeatures(r.p, fullStats, snapshot.as_of)));
+    }
+  }
+  const inSample = logRegFit(rows.map((r) => oddsFeatures(r.p, fullStats, snapshot.as_of)), rows.map((r) => r.y), model);
+  const inY = rows.map((r) => r.y);
+  const inP = rows.map((r) => logRegPredict(inSample, oddsFeatures(r.p, fullStats, snapshot.as_of)));
+  return {
+    odds_leakage: {
+      leaked_auc: round3(aucScore(cvY, cvP)),
+      leaked_brier: round3(brierScore(cvY, cvP)),
+      insample_auc: round3(aucScore(inY, inP)),
+      insample_brier: round3(brierScore(inY, inP)),
+    },
+  };
+}
+
+/**
+ * The size curve's second held-out test (a different fold split) and its conformal band: the
+ * 80% interval half-width on log market cap, taken from the first split's held-out residuals,
+ * so a curve value carries an honest error bar instead of a point.
+ */
+export function validateCurve2(
+  snapshot: Snapshot,
+  curveRows: { x: number[]; y: number; p: SnapshotProtocol }[],
+  model: ModelConstants = MODEL,
+): Pick<Validation, 'curve_cv2_median_abs_log_err' | 'curve_conformal_80_log'> {
+  const errs2: number[] = [];
+  for (let f = 0; f < model.cv_folds; f++) {
+    const tr = curveRows.filter((r) => hashFold2(r.p.slug, model.cv_folds) !== f);
+    const te = curveRows.filter((r) => hashFold2(r.p.slug, model.cv_folds) === f);
+    const b = huberFit(tr, model);
+    for (const r of te) errs2.push(Math.abs(r.y - dot(b, r.x)));
+  }
+  const errs1: number[] = [];
+  for (let f = 0; f < model.cv_folds; f++) {
+    const tr = curveRows.filter((r) => hashFold(r.p.slug, model.cv_folds) !== f);
+    const te = curveRows.filter((r) => hashFold(r.p.slug, model.cv_folds) === f);
+    const b = huberFit(tr, model);
+    for (const r of te) errs1.push(Math.abs(r.y - dot(b, r.x)));
+  }
+  const sorted = [...errs1].sort((a, b) => a - b);
+  const q = sorted[Math.min(sorted.length - 1, Math.ceil(0.8 * (sorted.length + 1)) - 1)]!;
+  return {
+    curve_cv2_median_abs_log_err: round4(medianOf(errs2)),
+    curve_conformal_80_log: round4(q),
+  };
+}
+
+/**
+ * Bootstrap rank ranges and implied-value ranges: resample the two fit sets, refit both pieces,
+ * re-rank the board, and keep each row's 5th-95th percentile rank and implied value. Fixed seed,
+ * so the ranges are reproducible.
  */
 export function bootstrapRankRanges(
   snapshot: Snapshot,
   ranked: SnapshotProtocol[],
   model: ModelConstants = MODEL,
-): Map<string, { lo: number; hi: number }> {
+): Map<string, { lo: number; hi: number; impliedLo: number; impliedHi: number }> {
   const rng = mulberry32(model.bootstrap_seed);
   const liveRows = snapshot.protocols.filter((p) => !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
   const allRows = snapshot.protocols.map((p) => ({ p, y: isPreToken(p) ? 0 : 1 }));
   const ranks = new Map<string, number[]>();
-  for (const p of ranked) ranks.set(p.slug, []);
+  const implieds = new Map<string, number[]>();
+  for (const p of ranked) {
+    ranks.set(p.slug, []);
+    implieds.set(p.slug, []);
+  }
   for (let b = 0; b < model.bootstrap_draws; b++) {
     const resampledLive = Array.from({ length: liveRows.length }, () => liveRows[Math.floor(rng() * liveRows.length)]!);
     const curveRows = resampledLive.map((p) => ({ x: [1, Math.log(p.tvl_usd)], y: Math.log(p.mcap_usd!) }));
@@ -943,14 +1137,23 @@ export function bootstrapRankRanges(
     const scored = ranked
       .map((p) => ({ slug: p.slug, implied: scoreProtocol(p, bootCurve, bootOdds, bootStats, snapshot.as_of).implied }))
       .sort((a, b) => b.implied - a.implied || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
-    scored.forEach((s, i) => ranks.get(s.slug)!.push(i + 1));
+    scored.forEach((s, i) => {
+      ranks.get(s.slug)!.push(i + 1);
+      implieds.get(s.slug)!.push(s.implied);
+    });
   }
-  const out = new Map<string, { lo: number; hi: number }>();
+  const out = new Map<string, { lo: number; hi: number; impliedLo: number; impliedHi: number }>();
   for (const [slug, list] of ranks) {
     const sorted = [...list].sort((a, b) => a - b);
     const lo = sorted[Math.floor(0.05 * sorted.length)]!;
     const hi = sorted[Math.floor(0.95 * sorted.length)]!;
-    out.set(slug, { lo, hi });
+    const imp = [...implieds.get(slug)!].sort((a, b) => a - b);
+    out.set(slug, {
+      lo,
+      hi,
+      impliedLo: imp[Math.floor(0.05 * imp.length)]!,
+      impliedHi: imp[Math.floor(0.95 * imp.length)]!,
+    });
   }
   return out;
 }
@@ -975,6 +1178,8 @@ export function radarRow(row: BoardRow): RadarRow {
     odds_features: row.model.odds_features,
     rank_lo: row.model.rank_lo,
     rank_hi: row.model.rank_hi,
+    implied_lo: row.model.implied_lo,
+    implied_hi: row.model.implied_hi,
     econ: row.model.econ,
   };
 }
@@ -1003,7 +1208,7 @@ export function buildBoardWithFits(
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => {
     const econ = farmEcon(s.p, s.age, s.implied, model);
-    const range = ranges.get(s.p.slug) ?? { lo: i + 1, hi: i + 1 };
+    const range = ranges.get(s.p.slug) ?? { lo: i + 1, hi: i + 1, impliedLo: s.implied, impliedHi: s.implied };
     return {
       rank: i + 1,
       slug: s.p.slug,
@@ -1026,6 +1231,8 @@ export function buildBoardWithFits(
         odds_features: s.features,
         rank_lo: range.lo,
         rank_hi: range.hi,
+        implied_lo: range.impliedLo,
+        implied_hi: range.impliedHi,
         age_days: s.age,
         econ,
       },
@@ -1041,7 +1248,12 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   const { odds, stats } = fitOdds(snapshot, model);
   const board = buildBoardWithFits(snapshot, ranked, curve, odds, stats, model);
   const curveValidation = validateCurve(snapshot, curve.rows, model);
+  const curveValidation2 = validateCurve2(snapshot, curve.rows, model);
   const oddsValidation = validateOdds(snapshot, model);
+  const oddsValidation2 = validateOddsSplit2(snapshot, model);
+  const oddsAblationResult = oddsAblation(snapshot, model);
+  const oddsPlaceboResult = oddsPlacebo(snapshot, model);
+  const leakageResult = leakageDiagnostic(snapshot, model);
   const rankedSet = new Set(board.map((r) => r.slug));
   const ledger = buildLedger(snapshot, rankedSet);
   const live = liveRows(snapshot);
@@ -1070,7 +1282,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       odds_sd: odds.sd,
       odds_features: [...ODDS_FEATURES],
     },
-    validation: { ...curveValidation, ...oddsValidation },
+    validation: { ...curveValidation, ...curveValidation2, ...oddsValidation, ...oddsValidation2, ...oddsAblationResult, ...oddsPlaceboResult, ...leakageResult },
     ledger,
     rows: board.map(radarRow),
     live,

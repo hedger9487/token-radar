@@ -1,4 +1,4 @@
-// A token-radar-01 entry (Node 22, standard library only), radar-2 model.
+// A token-radar-01 entry (Node 22, standard library only), radar-4 model.
 //
 // The program reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), scores every
 // pre-token protocol with the model in lib/model.ts, writes the ranked board to /output/board.json, and
@@ -87,6 +87,8 @@ process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.above_floor_size} above the floor, ${radar.live_size} live set aside)\n` +
     `token radar: size curve log(mcap) = ${radar.fitted.curve_intercept} + ${radar.fitted.curve_slope} x log(TVL) on ${radar.fitted.curve_fit_n} live tokens; ` +
     `odds 5-fold AUC ${radar.validation.odds_cv.auc} Brier ${radar.validation.odds_cv.brier}; ` +
+    `odds split-2 AUC ${radar.validation.odds_cv2.auc} Brier ${radar.validation.odds_cv2.brier}; ` +
+    `placebo AUC ${radar.validation.odds_placebo.auc}; ` +
     `walk-forward odds AUC ${radar.validation.odds_walkforward.auc} Brier ${radar.validation.odds_walkforward.brier}; ` +
     `curve walk-forward median actual/pred ${radar.validation.curve_walkforward_median_actual_pred}x\n` +
     `token radar: top 3: ${board.slice(0, 3).map((r) => `${r.name} $${r.implied_value_usd.toLocaleString('en-US')}`).join(', ')}\n` +

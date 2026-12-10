@@ -160,3 +160,11 @@ tbody tr[data-selected="true"] { background: color-mix(in srgb, var(--accent) 8%
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; }
 }
+
+.receipt { font-family: var(--font-num); font-size: 13px; padding: var(--step-3); border: 1px dashed var(--border); border-radius: var(--radius-control); background: var(--canvas); }
+.compare { margin-top: var(--step-4); padding: var(--step-5); display: grid; gap: var(--step-3); }
+.compare-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--step-3); }
+.compare-controls select { width: 100%; }
+.whatif-controls { display: flex; gap: var(--step-3); flex-wrap: wrap; }
+.whatif-controls select { min-width: 160px; }
+@media (max-width: 900px) { .compare-controls { grid-template-columns: 1fr; } }
